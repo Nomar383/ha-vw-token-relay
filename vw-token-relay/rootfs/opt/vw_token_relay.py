@@ -6458,7 +6458,7 @@ img{{max-width:100%;height:auto}}</style></head>
             if self.script:
                 try:
                     # List all prefs files
-                    prefs_list = self.script.exports_sync.read_shared_prefs("")
+                    prefs_list = self._rpc("read_shared_prefs", "")
                     prefs_data = json.loads(prefs_list)
                     log.info("DUMP_UI prefs files: %s", json.dumps(prefs_data.get("files", []))[:500])
 
@@ -10294,6 +10294,35 @@ fi
 
         return True
 
+    def _rpc(self, name, *args, timeout=15):
+        """Call a Frida agent RPC without waiting forever.
+
+        exports_sync has no timeout of its own. If the app's process stops
+        running (still alive, so no detach fires), the call blocks until
+        Android kills the app, and the keepalive thread blocks with it.
+        Raises TimeoutError; the abandoned daemon thread ends when the app
+        process does.
+        """
+        script = self.script
+        result = {}
+
+        def _call():
+            try:
+                result["value"] = getattr(script.exports_sync, name)(*args)
+            except Exception as e:
+                result["error"] = e
+
+        t = threading.Thread(target=_call, daemon=True, name=f"rpc-{name}")
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            log.warning("FRIDA_RPC: %s gave no answer in %ss — app process "
+                        "is not responding", name, timeout)
+            raise TimeoutError(f"Frida RPC {name} timed out")
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
+
     def _rehook_frida(self):
         """Call the agent's rehook() RPC and return diagnostic data.
 
@@ -10305,7 +10334,7 @@ fi
         if self.script is None:
             return False
         try:
-            raw = self.script.exports_sync.rehook()
+            raw = self._rpc("rehook")
             import json as _json
             result = _json.loads(raw)
             status = result.get('status', 'unknown')
@@ -10366,7 +10395,7 @@ fi
         found_something = False
         try:
             # Step 1: List all SharedPreferences files
-            raw = self.script.exports_sync.read_shared_prefs("")
+            raw = self._rpc("read_shared_prefs", "")
             import json as _json
             listing = _json.loads(raw)
             if "error" in listing:
@@ -10389,7 +10418,7 @@ fi
                 # Strip .xml extension for SharedPreferences name
                 pref_name = pf.replace(".xml", "")
                 try:
-                    raw = self.script.exports_sync.read_shared_prefs(pref_name)
+                    raw = self._rpc("read_shared_prefs", pref_name)
                     pdata = _json.loads(raw)
                     if "error" in pdata:
                         continue
@@ -10463,7 +10492,7 @@ fi
         if self.script is None:
             return False
         try:
-            raw = self.script.exports_sync.getStats()
+            raw = self._rpc("getStats")
             import json as _json
             result = _json.loads(raw)
             diag = result.get('diag', {})
