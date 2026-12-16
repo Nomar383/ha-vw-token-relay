@@ -614,6 +614,7 @@ class VWTokenRelay:
 
         # PIF health tracking
         self._last_token_time = None  # set on every fresh token capture
+        self._started_at = datetime.now()  # staleness baseline until then
         self._pif_reboot_cooldown = None  # prevent reboot loops
         self._pif_fix_attempts = 0        # count consecutive auto-fix cycles
         self._entry_stuck_count = 0       # consecutive EntryActivity stuck events
@@ -11245,8 +11246,11 @@ fi
             # Only notify the user (via 'critical' status) after auto-fix has been
             # attempted and failed — not on the first degradation.
             pif_status = "healthy"
-            if self._last_token_time:
-                token_age_min = (datetime.now() - self._last_token_time).total_seconds() / 60
+            # Count from startup until the first token, so a relay that starts
+            # with the phone already broken still tries to recover.
+            since = self._last_token_time or self._started_at
+            if since:
+                token_age_min = (datetime.now() - since).total_seconds() / 60
                 cooldown_ok = (
                     self._pif_reboot_cooldown is None
                     or (datetime.now() - self._pif_reboot_cooldown).total_seconds() > 1800  # 30min cooldown
