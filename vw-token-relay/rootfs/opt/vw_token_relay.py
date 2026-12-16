@@ -4980,12 +4980,17 @@ img{{max-width:100%;height:auto}}</style></head>
                 log.warning("ADB_KEY_PERSIST: push failed: %s",
                             r1.stderr.decode(errors="replace")[:200])
                 return
+            # adb joins its arguments into one line for the phone's shell, so
+            # the whole command has to be quoted for su, or only "cat" runs as
+            # root. adbkey.pub has no trailing newline: the echoes keep the key
+            # on its own line.
+            keys = "/data/misc/adb/adb_keys"
+            script = (
+                f"{{ echo; cat /data/local/tmp/adbkey.pub; echo; }} >> {keys} && "
+                f"sort -u -o {keys} {keys} && "
+                f"chmod 640 {keys} && chown system:shell {keys}")
             r2 = subprocess.run(
-                ["adb", "shell", "su", "-c",
-                 "cat /data/local/tmp/adbkey.pub >> /data/misc/adb/adb_keys && "
-                 "sort -u -o /data/misc/adb/adb_keys /data/misc/adb/adb_keys && "
-                 "chmod 640 /data/misc/adb/adb_keys && "
-                 "chown system:shell /data/misc/adb/adb_keys"],
+                ["adb", "shell", f"su -c '{script}'"],
                 capture_output=True, text=True, timeout=15)
             if r2.returncode == 0:
                 log.info("ADB_KEY_PERSIST: key persisted on phone "
