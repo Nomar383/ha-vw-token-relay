@@ -10460,6 +10460,42 @@ fi
                 return False  # global token is expiring/expired
         return True
 
+    def _handle_pending_login(self):
+        """Give a login screen time to finish, then fill it in.
+
+        Returns True while the caller must not restart the app.  Every restart
+        throws away the login page, so without this the recoveries for stale
+        tokens keep a logged-out app from ever reaching auto-login.
+        """
+        if not self._login_flow_active or self._maintenance.is_set():
+            return False
+        with self._lock:
+            expiries = [t["expiry"] for t in self.tokens.values()]
+            if self.global_expiry:
+                expiries.append(self.global_expiry)
+        if expiries and max(expiries) > datetime.now():
+            self._login_flow_active = None  # a valid token: login succeeded
+            return False
+
+        login_age = (datetime.now() - self._login_flow_active).total_seconds()
+        if login_age < 300:  # 5 minutes
+            log.info("Login flow active (%.0fs ago) — suppressing "
+                     "force-restart to let login complete", login_age)
+            time.sleep(30)
+            return True
+
+        # v1.53.15: Login flow stale — the WebView didn't complete on its
+        # own.  Fill in email/password instead of force-restarting.
+        log.warning("Login flow stale (%.0fs ago) — triggering auto-login "
+                    "to fill credentials", login_age)
+        self._login_flow_active = None
+        try:
+            self._auto_login()
+        except Exception as e:
+            log.error("Auto-login from stale login flow failed: %s", e)
+        time.sleep(15)
+        return True
+
     def _token_pipeline_active(self):
         """Return True if auth_header tokens have been captured recently.
 
@@ -10881,6 +10917,10 @@ fi
                         silent_detach_age, detach_threshold,
                         has_direct_refresh, ssl_active)
 
+            # Must run before anything below that restarts the app
+            if self._handle_pending_login():
+                continue
+
             # ── Consumer-starvation guard (v1.58.0) ──────────────────
             # The silent-detach check above keys on _last_token_time,
             # which is bumped by ANY auth_header bearer token the app
@@ -11061,38 +11101,8 @@ fi
                     continue
 
                 # ── Check if login flow is active — don't kill it ──
-                if self._login_flow_active:
-                    login_age = (datetime.now() - self._login_flow_active
-                                 ).total_seconds()
-                    if login_age < 300:  # 5 minutes
-                        log.info("Login flow active (%.0fs ago) — "
-                                 "suppressing force-restart to let "
-                                 "login complete", login_age)
-                        time.sleep(30)
-                        continue
-                    else:
-                        # v1.53.15: Login flow stale — the WebView
-                        # didn't complete on its own.  Trigger auto-
-                        # login to fill email/password instead of
-                        # force-restarting (which just cycles back to
-                        # the same stuck login screen).
-                        log.warning(
-                            "Login flow stale (%.0fs ago) — triggering "
-                            "auto-login to fill credentials", login_age)
-                        self._login_flow_active = None
-                        try:
-                            self._auto_login()
-                        except Exception as e:
-                            log.error("Auto-login from stale login "
-                                      "flow failed: %s", e)
-                        time.sleep(15)
-                        if self._tokens_are_fresh():
-                            log.info("Token flow recovered after "
-                                     "auto-login from stale login")
-                            no_token_count = 0
-                            self._recovery_attempts_since_success = 0
-                            self._consecutive_api_failures = 0
-                        continue
+                if self._handle_pending_login():
+                    continue
 
                 # ── Step 2: force-restart the app + reattach Frida (~35s) ──
                 no_token_count += 1
