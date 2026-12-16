@@ -52,14 +52,18 @@ done
 sh $M/killpi.sh
 
 if [ "$OLD" != "$NEW" ]; then
-    am force-stop "$VW_PKG"
+    # Apps take Build.* from zygote, which read the props when it started, so
+    # force-stopping the app is not enough. frida-server goes stale across the
+    # restart; the relay starts a new one.
+    setprop ctl.restart zygote
+    killall frida-server 2>/dev/null
     echo "AS_RESULT=changed $NEW"
 else
     echo "AS_RESULT=unchanged $NEW"
 fi
 EOS
 )
-    B64=$(printf 'VW_PKG=%s\n%s\n' "${VW_PACKAGE:-com.vw.carnet.release}" "$PHONE_SCRIPT" | base64 | tr -d '\n')
+    B64=$(printf '%s\n' "$PHONE_SCRIPT" | base64 | tr -d '\n')
     OUTPUT=$(adb shell "su -c 'echo $B64 | base64 -d | sh'" 2>&1 | tr -d '\r')
     echo "$OUTPUT" | sed 's/^/PIF:   /'
 
