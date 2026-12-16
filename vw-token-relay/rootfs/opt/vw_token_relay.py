@@ -620,6 +620,9 @@ class VWTokenRelay:
         self._entry_stuck_count = 0       # consecutive EntryActivity stuck events
         self._last_clear_data_time = None # last manual clear_data time
         self._login_flow_active = None   # timestamp when AzsCallbackActivity seen
+        # v1.59.0: distinguish "app logged out (recoverable)" from real PI loss
+        self._last_login_screen_seen = None   # last time app was seen logged out / in a login flow
+        self._consecutive_login_failures = 0  # auto-login attempts in a row that didn't yield fresh tokens
 
         # Silent-detach recovery tracking
         self._last_recovery_time = None   # prevents recovery storm on slow phone
@@ -4950,19 +4953,92 @@ img{{max-width:100%;height:auto}}</style></head>
                                retain=True)
             log.info("UI_RST: Maintenance mode OFF (keepalive restored)")
 
+    # ── ADB key persistence on phone ───────────────────────────────
+    def _write_adb_heartbeat(self):
+        """Write a timestamp to the phone so a watchdog script can detect
+        when ADB stops working.  Best-effort; failures are debug-only."""
+        try:
+            subprocess.run(
+                ['adb', 'shell',
+                 "su -c 'date +%s' > /data/local/tmp/.adb_heartbeat"],
+                capture_output=True, timeout=5)
+        except Exception:
+            pass
+
+    def _persist_adb_key_on_phone(self):
+        """Push ADB public key to phone's adb_keys file so auth survives
+        reboots and adbd restarts.  Called after every successful reconnect."""
+        try:
+            pubkey = "/data/.android/adbkey.pub"
+            if not os.path.exists(pubkey):
+                log.warning("ADB_KEY_PERSIST: no public key at %s", pubkey)
+                return
+            r1 = subprocess.run(
+                ["adb", "push", pubkey, "/data/local/tmp/adbkey.pub"],
+                capture_output=True, timeout=10)
+            if r1.returncode != 0:
+                log.warning("ADB_KEY_PERSIST: push failed: %s",
+                            r1.stderr.decode(errors="replace")[:200])
+                return
+            r2 = subprocess.run(
+                ["adb", "shell", "su", "-c",
+                 "cat /data/local/tmp/adbkey.pub >> /data/misc/adb/adb_keys && "
+                 "sort -u -o /data/misc/adb/adb_keys /data/misc/adb/adb_keys && "
+                 "chmod 640 /data/misc/adb/adb_keys && "
+                 "chown system:shell /data/misc/adb/adb_keys"],
+                capture_output=True, text=True, timeout=15)
+            if r2.returncode == 0:
+                log.info("ADB_KEY_PERSIST: key persisted on phone "
+                         "(survives reboots)")
+            else:
+                log.warning("ADB_KEY_PERSIST: shell cmd failed (rc=%d): %s",
+                            r2.returncode, r2.stderr[:200])
+        except Exception as e:
+            log.warning("ADB_KEY_PERSIST: error: %s", e)
+
     # ── Wake the VW app to trigger token refresh ────────────────────
     def _adb_check(self):
         """Verify ADB can reach the phone. Returns True if device is online."""
+        def _parse_devices(output):
+            """Parse 'adb devices' output into categorized lists."""
+            all_lines = [l for l in output.strip().splitlines()
+                         if l and not l.startswith("List")]
+            online = [l for l in all_lines if "\tdevice" in l]
+            unauth = [l for l in all_lines if "unauthorized" in l]
+            return online, unauth
+
         try:
             result = subprocess.run(
                 ["adb", "devices"], capture_output=True, text=True, timeout=5,
             )
-            lines = [l for l in result.stdout.strip().splitlines()
-                     if l and not l.startswith("List") and "device" in l]
-            if lines:
-                log.debug("ADB: device(s) online: %s", lines)
+            online, unauth = _parse_devices(result.stdout)
+
+            if online:
+                log.debug("ADB: device(s) online: %s", online)
+                self._write_adb_heartbeat()
                 return True
-            # No device — try reconnecting USB
+
+            # ── Device present but unauthorized ──
+            if unauth:
+                log.warning("ADB: device present but UNAUTHORIZED — "
+                            "approval needed on phone screen")
+                # Wait a bit in case user is about to tap Allow
+                for attempt in range(3):
+                    time.sleep(5)
+                    r = subprocess.run(
+                        ["adb", "devices"], capture_output=True,
+                        text=True, timeout=5)
+                    online2, _ = _parse_devices(r.stdout)
+                    if online2:
+                        log.info("ADB: device authorized after %ds wait: %s",
+                                 (attempt + 1) * 5, online2)
+                        self._persist_adb_key_on_phone()
+                        return True
+                log.error("ADB: device still unauthorized after 15 s wait — "
+                          "approve ADB debug prompt on phone")
+                return False
+
+            # ── No device at all — try reconnecting USB ──
             log.warning("ADB: no device found — running adb reconnect")
             subprocess.run(["adb", "kill-server"], capture_output=True, timeout=5)
             time.sleep(1)
@@ -4971,12 +5047,16 @@ img{{max-width:100%;height:auto}}</style></head>
             result2 = subprocess.run(
                 ["adb", "devices"], capture_output=True, text=True, timeout=5,
             )
-            lines2 = [l for l in result2.stdout.strip().splitlines()
-                      if l and not l.startswith("List") and "device" in l]
-            if lines2:
-                log.info("ADB: device reconnected: %s", lines2)
+            online3, unauth3 = _parse_devices(result2.stdout)
+            if online3:
+                log.info("ADB: device reconnected: %s", online3)
+                self._persist_adb_key_on_phone()
                 return True
-            log.error("ADB: still no device after reconnect")
+            if unauth3:
+                log.error("ADB: device back but UNAUTHORIZED after "
+                          "reconnect — approve ADB debug prompt on phone")
+            else:
+                log.error("ADB: still no device after reconnect")
             return False
         except Exception as e:
             log.error("ADB: device check failed: %s", e)
@@ -5361,23 +5441,33 @@ img{{max-width:100%;height:auto}}</style></head>
                         # the root cause is always PI failures, not
                         # OAuth corruption).
                         if self._entry_stuck_count >= 2:
-                            log.warning(
-                                "NAV: %s stuck %d times — "
-                                "updating PIF and doing full "
-                                "app restart (no data wipe)",
-                                act_name,
-                                self._entry_stuck_count)
+                            stuck_n = self._entry_stuck_count
                             self._entry_stuck_count = 0
-                            # Update PIF fingerprint first
-                            try:
-                                self._update_pif()
-                            except Exception as e:
+                            # v1.59.0: A stuck Entry screen is usually just a
+                            # logged-out app, NOT PI loss.  Only update PIF when
+                            # auto-login has failed repeatedly (the real PI-loss
+                            # signal) — otherwise just restart, which re-triggers
+                            # auto-login.  Never clear app data (wipes pairings).
+                            if self._consecutive_login_failures >= 3:
                                 log.warning(
-                                    "NAV: PIF update failed: %s",
-                                    e)
-                            time.sleep(5)
-                            # Full restart (force-stop + relaunch
-                            # + Frida reattach) — preserves app data
+                                    "NAV: %s stuck %d times AND %d login "
+                                    "failures — updating PIF (possible PI "
+                                    "loss) + full restart", act_name, stuck_n,
+                                    self._consecutive_login_failures)
+                                try:
+                                    self._update_pif()
+                                except Exception as e:
+                                    log.warning(
+                                        "NAV: PIF update failed: %s", e)
+                                time.sleep(5)
+                            else:
+                                log.warning(
+                                    "NAV: %s stuck %d times — full restart "
+                                    "(login problem, not PI; login_failures=%d, "
+                                    "skipping PIF update)", act_name, stuck_n,
+                                    self._consecutive_login_failures)
+                            # Full restart (force-stop + relaunch + Frida
+                            # reattach) — preserves app data
                             threading.Thread(
                                 target=self._wake_app_full_restart,
                                 daemon=True).start()
@@ -5400,18 +5490,19 @@ img{{max-width:100%;height:auto}}</style></head>
                 # Set a flag so the keepalive loop doesn't force-restart
                 # the app while the user is logging in.
                 if "AzsCall" in fg:
+                    self._last_login_screen_seen = datetime.now()  # v1.59.0: app is logged out / in login flow
                     if self._login_flow_active is None:
                         self._login_flow_active = datetime.now()
                         log.info("NAV: On AzsCallbackActivity (login flow) — "
                                  "waiting for login to complete (auto-login "
-                                 "triggers after 5 min if stuck)...")
+                                 "triggers after ~2.5 min if stuck)...")
                     else:
                         login_stuck_min = (
                             datetime.now() - self._login_flow_active
                         ).total_seconds() / 60
                         log.info("NAV: Still on AzsCallbackActivity — login "
                                  "flow stuck for %.1f min (auto-login "
-                                 "triggers after 5 min)", login_stuck_min)
+                                 "triggers after ~2.5 min)", login_stuck_min)
                     time.sleep(15)
                     return True
 
@@ -7753,6 +7844,7 @@ img{{max-width:100%;height:auto}}</style></head>
 
         try:
             log.info("AUTO_LOGIN: ====== Starting automated login flow ======")
+            self._last_login_screen_seen = datetime.now()  # v1.59.0: app needs login (logged out)
 
             # Step 1: Force-stop app (preserve app data — never pm clear)
             log.info("AUTO_LOGIN: Step 1 — Force-stopping app (no data wipe)...")
@@ -9701,6 +9793,25 @@ fi
                                              payload.get("url"))
             self._publish_tokens()
             self._expect_gc_crash = True  # tokens captured; suppress reattach on ART GC crash
+            # v1.59.4: only clear the login-failure counter on a GENUINE grant
+            # (access/id token present).  A 401 error response — e.g. PI dropped to
+            # BASIC so VW returns "Unauthorized exception" at /oidc/v1/token — is a
+            # token_response too, and clearing on it masked repeated login failures,
+            # so the counter never reached the escalation threshold and the relay
+            # never auto-fixed (or notified about) a real PI loss.
+            _granted = False
+            try:
+                _tr_body = json.loads(payload.get("body") or "{}")
+                _granted = bool(_tr_body.get("access_token") or _tr_body.get("id_token"))
+            except Exception:
+                _granted = False
+            if _granted and self._consecutive_login_failures:
+                log.info("LOGIN: fresh OIDC grant captured — clearing login-failure "
+                         "counter (was %d)", self._consecutive_login_failures)
+                self._consecutive_login_failures = 0
+            elif not _granted:
+                log.debug("TOKEN_RESP carried no grant (error/empty) — NOT clearing "
+                          "login-failure counter (=%d)", self._consecutive_login_failures)
 
         elif msg_type == "auth_header":
             self._store_token_from_header(payload["token"], payload["url"])
@@ -10417,6 +10528,7 @@ fi
             return False
 
         log.info("Running auto re-login...")
+        self._last_login_screen_seen = datetime.now()  # v1.59.0: app needs login (logged out)
         try:
             result = subprocess.run(
                 [sys.executable, "vw_auto_login.py",
@@ -10432,9 +10544,13 @@ fi
                 return True
             else:
                 log.error("Auto re-login failed: %s", result.stderr[-200:] if result.stderr else "(empty)")
+                self._consecutive_login_failures += 1  # v1.59.0: repeated failures => possible PI loss
+                log.warning("AUTO-LOGIN: re-login failed — consecutive login failures=%d",
+                            self._consecutive_login_failures)
                 return False
         except Exception as e:
             log.error("Auto re-login error: %s", e)
+            self._consecutive_login_failures += 1  # v1.59.0: repeated failures => possible PI loss
             return False
 
     def _tokens_are_fresh(self):
@@ -10478,7 +10594,7 @@ fi
             return False
 
         login_age = (datetime.now() - self._login_flow_active).total_seconds()
-        if login_age < 300:  # 5 minutes
+        if login_age < 150:  # v1.59.0: 2.5 min (was 5)
             log.info("Login flow active (%.0fs ago) — suppressing "
                      "force-restart to let login complete", login_age)
             time.sleep(30)
@@ -10494,6 +10610,18 @@ fi
         except Exception as e:
             log.error("Auto-login from stale login flow failed: %s", e)
         time.sleep(15)
+        if self._tokens_are_fresh():
+            log.info("Token flow recovered after auto-login from stale login")
+            self._recovery_attempts_since_success = 0
+            self._consecutive_api_failures = 0
+            self._consecutive_login_failures = 0
+        else:
+            # Repeated failures here are the signal that PI may be lost
+            # (the OIDC token exchange needs a valid PI token).
+            self._consecutive_login_failures += 1
+            log.warning("AUTO-LOGIN: no fresh tokens after re-login "
+                        "— consecutive login failures=%d",
+                        self._consecutive_login_failures)
         return True
 
     def _token_pipeline_active(self):
@@ -11265,11 +11393,32 @@ fi
                     self._pif_reboot_cooldown is None
                     or (datetime.now() - self._pif_reboot_cooldown).total_seconds() > 1800  # 30min cooldown
                 )
+                # v1.59.0: A stale token because the app is LOGGED OUT is a login
+                # problem, not Play Integrity.  SPIC can read STRONG while tokens
+                # are stale purely because the app needs to log back in.  Only treat
+                # it as PI loss (and fire _update_pif — which doesn't apply to the
+                # own-fingerprint setup and alarms the user) once auto-login has
+                # failed repeatedly; that IS a PI-loss signal, since the OIDC token
+                # exchange needs a valid PI token.
+                login_recovering = (
+                    self._last_login_screen_seen is not None
+                    and (datetime.now() - self._last_login_screen_seen).total_seconds() < 900  # logged out in last 15 min
+                    and self._consecutive_login_failures < 3
+                )
                 if token_age_min <= 45:
-                    # Token is fresh — reset fix counter
+                    # Token is fresh — reset fix counters
                     if self._pif_fix_attempts > 0:
                         log.info("PIF HEALTH: Token refreshed after %d fix attempt(s)", self._pif_fix_attempts)
                     self._pif_fix_attempts = 0
+                    if self._last_token_time:  # not the startup baseline
+                        self._consecutive_login_failures = 0
+                elif token_age_min > 45 and login_recovering:
+                    # App is logged out and auto-login still has a real chance —
+                    # not a PI failure.  Suppress the PIF escalation + user alarm.
+                    pif_status = "login_recovering"
+                    log.info("PIF HEALTH: token stale %.0f min but app is logging back "
+                             "in (login_failures=%d) — logout, not PI loss; skipping "
+                             "PIF update", token_age_min, self._consecutive_login_failures)
                 elif token_age_min > 45 and cooldown_ok:
                     self._pif_fix_attempts += 1
                     if self._pif_fix_attempts <= 1:
