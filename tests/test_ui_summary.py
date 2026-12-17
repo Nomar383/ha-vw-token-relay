@@ -21,27 +21,27 @@ class UiSummaryTests(unittest.TestCase):
     def _fn(self, log):
         fn = next(n for n in ast.walk(TREE)
                   if isinstance(n, ast.FunctionDef) and n.name == "_log_ui_summary")
-        ns = {"log": log}
+        ns = {"log": log, "VW_PACKAGE": "com.vw.carnet.release"}
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
         return ns["_log_ui_summary"]
 
-    def test_logs_only_labelled_nodes(self):
+    def _run(self, xml, **kw):
         lines = []
         log = logging.getLogger("t")
         log.info = lambda fmt, *a: lines.append(fmt % a)
-        self._fn(log)(None, XML, "x")
-        self.assertEqual(len(lines), 2)
-        self.assertIn("text='Atlas'", lines[0])
-        self.assertIn("desc='Menu'", lines[1])
+        self._fn(log)(None, xml, "x", **kw)
+        return lines
+
+    def test_one_line_with_vw_labels_only(self):
+        xml = XML.replace("</hierarchy>",
+                          '<node package="other" text="Other app"/></hierarchy>')
+        lines = self._run(xml)
+        self.assertEqual(lines, ["UI_SUMMARY[x]: Atlas | Menu"])
 
     def test_limit_and_bad_xml(self):
-        lines = []
-        log = logging.getLogger("t")
-        log.info = lambda fmt, *a: lines.append(fmt % a)
-        f = self._fn(log)
-        f(None, XML, "x", limit=1)
-        self.assertEqual(len(lines), 2)       # 1 node + truncation note
-        f(None, "<not xml", "x")              # must not raise
+        self.assertEqual(self._run(XML, limit=1),
+                         ["UI_SUMMARY[x]: Atlas | (+1 more)"])
+        self.assertEqual(self._run("<not xml"), [])   # must not raise
 
     def test_banner_uses_build_version(self):
         self.assertNotIn("v1.53.18 running", TEXT)

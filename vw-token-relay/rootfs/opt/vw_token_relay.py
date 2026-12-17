@@ -5343,7 +5343,7 @@ img{{max-width:100%;height:auto}}</style></head>
                     log.warning("NAV: On MainActivity but no bottom nav found "
                                 "— pressing BACK to escape sub-view")
                     self._nav_summaries = getattr(self, "_nav_summaries", 0) + 1
-                    if self._nav_summaries <= 3:
+                    if self._nav_summaries <= 2:
                         self._log_ui_summary(xml, "no-nav")
                     subprocess.run(
                         ["adb", "shell", "su", "-c", "input keyevent BACK"],
@@ -7454,30 +7454,25 @@ img{{max-width:100%;height:auto}}</style></head>
             log.warning("UI_XML: dump failed: %s", e)
             return None
 
-    def _log_ui_summary(self, xml_str, label, limit=40):
-        """Log the labelled nodes on screen, so a screen the relay can't
+    def _log_ui_summary(self, xml_str, label, limit=25):
+        """Log the labels on screen in one line, so a screen the relay can't
         classify can be diagnosed from the add-on log alone."""
         import xml.etree.ElementTree as ET
         try:
             root = ET.fromstring(xml_str)
         except ET.ParseError:
             return
-        shown = 0
+        labels = []
         for node in root.iter("node"):
             a = node.attrib
-            text = a.get("text", "")
-            desc = a.get("content-desc", "")
-            if not (text or desc):
+            if a.get("package") != VW_PACKAGE:
                 continue
-            if shown >= limit:
-                log.info("UI_SUMMARY[%s]: ... truncated at %d", label, limit)
-                break
-            log.info("UI_SUMMARY[%s]: pkg=%s text=%r desc=%r id=%s "
-                     "clickable=%s bounds=%s", label,
-                     a.get("package", "?"), text[:40], desc[:40],
-                     a.get("resource-id", "").rsplit("/", 1)[-1],
-                     a.get("clickable", "?"), a.get("bounds", "?"))
-            shown += 1
+            value = (a.get("text") or a.get("content-desc") or "").strip()
+            if value and value not in labels:
+                labels.append(value[:30])
+        more = len(labels) - limit
+        log.info("UI_SUMMARY[%s]: %s%s", label, " | ".join(labels[:limit]),
+                 " | (+%d more)" % more if more > 0 else "")
 
     def _find_ui_elements(self, xml_str, text=None, content_desc=None,
                           resource_id=None, class_name=None):
