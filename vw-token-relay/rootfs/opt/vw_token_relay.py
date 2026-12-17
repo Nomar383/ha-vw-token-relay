@@ -72,6 +72,8 @@ VW_USER_LOCALE = os.environ.get("VW_USER_LOCALE", f"en-{_REGION}")
 VW_APP_VERSION = os.environ.get("VW_APP_VERSION", "2026.6.12-9207")
 # Set from the add-on version at image build time (see Dockerfile).
 RELAY_VERSION = os.environ.get("RELAY_VERSION") or "unknown"
+# Texts only the myVW vehicle dashboard shows (its tab bar has no labels).
+VW_DASHBOARD_TEXTS = ("Vehicle location", "Driving data", "Vehicle information")
 
 # Respect LOG_LEVEL env var from add-on config
 _log_level = os.environ.get("LOG_LEVEL", "info").upper()
@@ -5324,6 +5326,15 @@ img{{max-width:100%;height:auto}}</style></head>
                              cx, cy)
                     self._adb_tap(cx, cy, label="NAV-tap-home")
                     time.sleep(3)
+                    return True
+                elif any(e[3].get("package") == VW_PACKAGE
+                         and e[3].get("text") in VW_DASHBOARD_TEXTS
+                         for t in VW_DASHBOARD_TEXTS
+                         for e in self._find_ui_elements(xml, text=t)):
+                    # The vehicle dashboard exposes no tab labels, so the
+                    # tab lookup above finds nothing even though this is the
+                    # screen we want. BACK here would close the app.
+                    log.info("NAV: On the vehicle dashboard — good")
                     return True
                 else:
                     # No bottom nav found — app is likely in a sub-screen
