@@ -1,6 +1,10 @@
 ARG BUILD_FROM
 FROM ${BUILD_FROM}
 
+# Supplied by the Supervisor at build time; shown in the startup banner.
+ARG BUILD_VERSION
+ENV RELAY_VERSION=${BUILD_VERSION}
+
 # Install system dependencies (Debian-based)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \

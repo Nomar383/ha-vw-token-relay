@@ -52,6 +52,7 @@ class NavBackTests(unittest.TestCase):
             _get_foreground_activity=lambda: phone.front + "/.MainActivity",
             _dismiss_vw_alert_dialogs=lambda **k: None,
             _dismiss_vw_interstitials=lambda **k: None,
+            _log_ui_summary=lambda *a, **k: None,
         )
         # The other app's "Home" tab, as seen after it is exposed
         relay._dump_ui_xml = lambda: (

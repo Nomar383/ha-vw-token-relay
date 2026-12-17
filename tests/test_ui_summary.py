@@ -1,0 +1,54 @@
+"""The no-nav diagnostic and the startup banner version."""
+import ast
+import logging
+import unittest
+from pathlib import Path
+
+SRC = Path(__file__).parents[1] / "vw-token-relay/rootfs/opt/vw_token_relay.py"
+TEXT = SRC.read_text(encoding="utf-8")
+TREE = ast.parse(TEXT)
+
+XML = """<hierarchy>
+<node package="com.vw.carnet.release" text="" content-desc="" bounds="[0,0][1,1]"/>
+<node package="com.vw.carnet.release" text="Atlas" content-desc="" resource-id="a:id/name"
+      clickable="true" bounds="[10,20][30,40]"/>
+<node package="com.vw.carnet.release" text="" content-desc="Menu" clickable="false"
+      bounds="[1,2][3,4]"/>
+</hierarchy>"""
+
+
+class UiSummaryTests(unittest.TestCase):
+    def _fn(self, log):
+        fn = next(n for n in ast.walk(TREE)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_log_ui_summary")
+        ns = {"log": log}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
+        return ns["_log_ui_summary"]
+
+    def test_logs_only_labelled_nodes(self):
+        lines = []
+        log = logging.getLogger("t")
+        log.info = lambda fmt, *a: lines.append(fmt % a)
+        self._fn(log)(None, XML, "x")
+        self.assertEqual(len(lines), 2)
+        self.assertIn("text='Atlas'", lines[0])
+        self.assertIn("desc='Menu'", lines[1])
+
+    def test_limit_and_bad_xml(self):
+        lines = []
+        log = logging.getLogger("t")
+        log.info = lambda fmt, *a: lines.append(fmt % a)
+        f = self._fn(log)
+        f(None, XML, "x", limit=1)
+        self.assertEqual(len(lines), 2)       # 1 node + truncation note
+        f(None, "<not xml", "x")              # must not raise
+
+    def test_banner_uses_build_version(self):
+        self.assertNotIn("v1.53.18 running", TEXT)
+        self.assertIn('RELAY_VERSION = os.environ.get("RELAY_VERSION")', TEXT)
+        self.assertIn("ENV RELAY_VERSION=${BUILD_VERSION}",
+                      (SRC.parents[2] / "Dockerfile").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

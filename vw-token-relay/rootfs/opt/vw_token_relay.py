@@ -70,6 +70,8 @@ _REGION = "US" if ".us00." in BASE_URL else "CA"
 VW_USER_COUNTRY = os.environ.get("VW_USER_COUNTRY", _REGION)
 VW_USER_LOCALE = os.environ.get("VW_USER_LOCALE", f"en-{_REGION}")
 VW_APP_VERSION = os.environ.get("VW_APP_VERSION", "2026.6.12-9207")
+# Set from the add-on version at image build time (see Dockerfile).
+RELAY_VERSION = os.environ.get("RELAY_VERSION") or "unknown"
 
 # Respect LOG_LEVEL env var from add-on config
 _log_level = os.environ.get("LOG_LEVEL", "info").upper()
@@ -498,7 +500,7 @@ rpc.exports = {
 };
 """
 
-# Path to compiled Frida agent (bundled frida-java-bridge for Frida 17+)
+# Path to the Frida agent (plain JS, no bundled dependencies since v3.3)
 COMPILED_AGENT_PATH = "/opt/compiled_agent.js"
 
 
@@ -5329,6 +5331,9 @@ img{{max-width:100%;height:auto}}</style></head>
                     # normal dashboard API calls. Press BACK to escape.
                     log.warning("NAV: On MainActivity but no bottom nav found "
                                 "— pressing BACK to escape sub-view")
+                    self._nav_summaries = getattr(self, "_nav_summaries", 0) + 1
+                    if self._nav_summaries <= 3:
+                        self._log_ui_summary(xml, "no-nav")
                     subprocess.run(
                         ["adb", "shell", "su", "-c", "input keyevent BACK"],
                         capture_output=True, timeout=10)
@@ -7437,6 +7442,31 @@ img{{max-width:100%;height:auto}}</style></head>
         except Exception as e:
             log.warning("UI_XML: dump failed: %s", e)
             return None
+
+    def _log_ui_summary(self, xml_str, label, limit=40):
+        """Log the labelled nodes on screen, so a screen the relay can't
+        classify can be diagnosed from the add-on log alone."""
+        import xml.etree.ElementTree as ET
+        try:
+            root = ET.fromstring(xml_str)
+        except ET.ParseError:
+            return
+        shown = 0
+        for node in root.iter("node"):
+            a = node.attrib
+            text = a.get("text", "")
+            desc = a.get("content-desc", "")
+            if not (text or desc):
+                continue
+            if shown >= limit:
+                log.info("UI_SUMMARY[%s]: ... truncated at %d", label, limit)
+                break
+            log.info("UI_SUMMARY[%s]: pkg=%s text=%r desc=%r id=%s "
+                     "clickable=%s bounds=%s", label,
+                     a.get("package", "?"), text[:40], desc[:40],
+                     a.get("resource-id", "").rsplit("/", 1)[-1],
+                     a.get("clickable", "?"), a.get("bounds", "?"))
+            shown += 1
 
     def _find_ui_elements(self, xml_str, text=None, content_desc=None,
                           resource_id=None, class_name=None):
@@ -10268,13 +10298,13 @@ fi
         self.session.on("detached", self._on_detached)
 
         log.info("Loading Frida script (process still suspended)...")
-        # Load compiled agent (bundles frida-java-bridge for Frida 17+)
+        # Load the agent (native hooks only, no Java bridge)
         # Fall back to inline script if compiled agent not found.
         import os as _os
         if _os.path.isfile(COMPILED_AGENT_PATH):
             with open(COMPILED_AGENT_PATH, "r") as _f:
                 script_source = _f.read()
-            log.info("Using compiled agent (%d bytes, bundled frida-java-bridge)",
+            log.info("Using agent %s (%d bytes)", COMPILED_AGENT_PATH,
                      len(script_source))
         else:
             script_source = FRIDA_SCRIPT
@@ -11568,7 +11598,8 @@ fi
         threading.Thread(target=_startup_prop_check, daemon=True).start()
 
         log.info("=" * 60)
-        log.info("VW Token Relay v1.53.18 running%s", " (NO FRIDA)" if not frida_ok else "")
+        log.info("VW Token Relay v%s running%s", RELAY_VERSION,
+                 " (NO FRIDA)" if not frida_ok else "")
         log.info("  MQTT: %s:%d", self.mqtt_host, self.mqtt_port)
         log.info("  Topics:")
         log.info("    %s/tokens       — current token state (retained)", MQTT_TOPIC_PREFIX)
