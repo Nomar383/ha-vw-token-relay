@@ -5284,11 +5284,15 @@ img{{max-width:100%;height:auto}}</style></head>
             # ── Main dashboard: ensure Home tab is active ──
             if on_main and xml:
                 log.info("NAV: On MainActivity — checking tab state")
-                # Find bottom nav items by content-desc
-                home_tab = self._find_ui_elements(
-                    xml, content_desc="Home")
-                nav_tab = self._find_ui_elements(
-                    xml, content_desc="Navigation")
+                # Find bottom nav items by content-desc. Other apps (e.g.
+                # Google Home) have a "Home" tab too, so only accept VW's.
+                def _vw_tabs(dump, desc):
+                    return [e for e in self._find_ui_elements(
+                                dump, content_desc=desc)
+                            if e[3].get("package") == VW_PACKAGE]
+
+                home_tab = _vw_tabs(xml, "Home")
+                nav_tab = _vw_tabs(xml, "Navigation")
 
                 # Active tab has clickable="false"
                 home_active = (home_tab and
@@ -5329,11 +5333,17 @@ img{{max-width:100%;height:auto}}</style></head>
                         ["adb", "shell", "su", "-c", "input keyevent BACK"],
                         capture_output=True, timeout=10)
                     time.sleep(3)
+                    # BACK on the app's root screen closes it and exposes
+                    # whatever is underneath. Bring VW back and stop there.
+                    if VW_PACKAGE not in (self._get_foreground_activity() or ""):
+                        log.warning("NAV: BACK left the VW app — relaunching")
+                        _ensure_app_fg()
+                        return True
                     # Check if we now have the bottom nav
                     xml2 = self._dump_ui_xml()
                     if xml2:
                         self._dismiss_vw_alert_dialogs(xml=xml2)
-                        home2 = self._find_ui_elements(xml2, content_desc="Home")
+                        home2 = _vw_tabs(xml2, "Home")
                         if home2:
                             home2_active = home2[0][3].get("clickable") == "false"
                             if not home2_active:
