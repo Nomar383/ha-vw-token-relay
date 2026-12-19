@@ -10656,6 +10656,54 @@ fi
                 return False  # global token is expiring/expired
         return True
 
+    def _token_expiries(self):
+        """Expiry times of every token currently held."""
+        with self._lock:
+            expiries = [t["expiry"] for t in self.tokens.values()]
+            if self.global_expiry:
+                expiries.append(self.global_expiry)
+        return expiries
+
+    def _next_keepalive_wait(self):
+        """Seconds until the next keepalive cycle: the usual 3 minutes, or
+        sooner so that a cycle lands just after the next token expiry."""
+        now = datetime.now()
+        ahead = [(e - now).total_seconds() for e in self._token_expiries()
+                 if e > now]
+        return min([180] + [secs + 5 for secs in ahead])
+
+    def _reopen_app_if_expired(self):
+        """Close and reopen the app when a token has just expired.
+
+        The app renews its token when it is reopened, but not while it sits
+        on the dashboard.  This keeps the process (and Frida) alive, unlike
+        the force-restart that follows if it doesn't work.  Tried once per
+        expiry.  Returns True if fresh tokens arrived.
+        """
+        now = datetime.now()
+        expired = [e for e in self._token_expiries() if e <= now]
+        if not expired or max(expired) == getattr(self, "_reopened_for", None):
+            return False
+        if self._handle_pending_login():
+            return False
+        self._reopened_for = max(expired)
+        log.info("Token expired — reopening the VW app to renew it")
+        if VW_PACKAGE in (self._get_foreground_activity() or ""):
+            subprocess.run(
+                ["adb", "shell", "su", "-c", "input keyevent BACK"],
+                capture_output=True, timeout=10)
+            time.sleep(3)
+        subprocess.run(
+            ["adb", "shell", "am", "start",
+             "-a", "android.intent.action.MAIN",
+             "-c", "android.intent.category.LAUNCHER",
+             VW_PACKAGE],
+            capture_output=True, timeout=10)
+        time.sleep(10)
+        self._navigate_to_vehicle()
+        time.sleep(20)
+        return self._tokens_are_fresh()
+
     def _handle_pending_login(self):
         """Give a login screen time to finish, then fill it in.
 
@@ -10955,7 +11003,7 @@ fi
         while self._running:
             # Wait up to 3 minutes — _recovery_event wakes us immediately
             # when _on_detached fires (instead of waiting the full 180s).
-            self._recovery_event.wait(timeout=180)
+            self._recovery_event.wait(timeout=self._next_keepalive_wait())
             self._recovery_event.clear()
 
             # ── Maintenance mode: pause all screen-touching recovery so a
@@ -11243,6 +11291,11 @@ fi
                 if self._tokens_are_fresh():
                     no_token_count = 0
                     self._login_flow_active = None  # login succeeded
+                    continue
+
+                if self._reopen_app_if_expired():
+                    log.info("Token renewed by reopening the app")
+                    no_token_count = 0
                     continue
 
                 # ── v1.53.11: Skip force-restart when pipeline is active ──
