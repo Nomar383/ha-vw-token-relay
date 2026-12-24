@@ -49,6 +49,7 @@ class NavBackTests(unittest.TestCase):
         find = _load("_find_ui_elements", {"log": mock.Mock()})
         relay = types.SimpleNamespace(
             vw_spin="",
+            _enter_spin_if_present=lambda _xml: False,
             _adb_check=lambda: True,
             _adb_tap=lambda *a, **k: self.fail("tapped another screen"),
             _get_foreground_activity=lambda: phone.front + "/.MainActivity",
